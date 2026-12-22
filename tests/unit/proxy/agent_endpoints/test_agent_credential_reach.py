@@ -35,6 +35,7 @@ _PROXY_ENVIRONMENT: Final = MappingProxyType(
             name: f"proxy-{name.lower()}"
             for name in (
                 "OPENAI_API_KEY ANTHROPIC_API_KEY AZURE_API_KEY MISTRAL_API_KEY LANGGRAPH_API_KEY "
+                "GEMINI_API_KEY OPENROUTER_API_KEY OLLAMA_API_KEY REPLICATE_API_KEY HOSTED_VLLM_API_KEY "
                 "LITELLM_PROXY_API_KEY AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN "
                 "DATABRICKS_API_KEY DATABRICKS_CLIENT_ID DATABRICKS_CLIENT_SECRET PROXY_ONLY_SECRET"
             ).split()
@@ -293,3 +294,61 @@ def test_no_accepted_change_sends_a_secret_anywhere_new(
 @pytest.mark.parametrize("name", sorted(_AGENTS))
 def test_the_call_path_used_above_sends_each_kind_of_agent(outbound: list[Sent], name: str) -> None:
     assert asyncio.run(_call(_saved(name, key=False, base=True, card_url=B), outbound))
+
+
+# Names that litellm.completion routes on, whatever provider is set, beside ordinary ones.
+_MODEL_NAMES: Final = (
+    *("gpt-4o-mini", "claude-3-5-haiku-latest", "gemini-2.5-flash", "mistral-large-latest", "codestral-latest"),
+    *("replicate-x", "claude-replicate", "gemini-replicate", "ft:gpt-3.5-turbo", "ft:babbage-002", "davinci-002"),
+    *("command-r", "deepseek-chat", "llama3", "meta/llama-2-70b-chat", "openrouter/auto", "openai/gpt-4o", "azure/x"),
+)
+_USUAL_MODEL: Final = MappingProxyType(
+    {
+        "anthropic": "claude-3-haiku-20240307",
+        "azure": "gpt-4o",
+        "custom_openai": "gpt-4o",
+        "gemini": "gemini-2.0-flash",
+        "hosted_vllm": "llama3",
+        "litellm_proxy": "gpt-4o",
+        "mistral": "mistral-small-latest",
+        "ollama": "llama3",
+        "ollama_chat": "llama3",
+        "openai": "gpt-4o",
+        "openrouter": "openai/gpt-4o",
+    }
+)
+
+
+def _host_reached(sent: tuple[Sent, ...]) -> frozenset[tuple[str, str]]:
+    return frozenset((secret, httpx.URL(place.split(" ")[0]).host) for secret, place in _credentials_at(sent))
+
+
+@pytest.mark.parametrize("key", [{}, {"api_key": "stored-key"}], ids=["proxy key", "stored key"])
+@pytest.mark.parametrize("base", [None, A], ids=["usual address", "own address"])
+@pytest.mark.parametrize("provider", sorted(_USUAL_MODEL))
+def test_an_accepted_model_change_keeps_each_credential_where_it_was(
+    outbound: list[Sent], provider: str, base: str | None, key: dict[str, str]
+) -> None:
+    def saved(model: str) -> AgentSnapshot:
+        params: Final = {"custom_llm_provider": provider, "model": model, "api_base": base, **key}
+        return agent(agent_card_params=card(B), litellm_params=params)
+
+    live: Final = saved(_USUAL_MODEL[provider])
+    allowed: Final = [name for name in _MODEL_NAMES if asyncio.run(refused_address(live, saved(name))) is None]
+    usual: Final = _host_reached(asyncio.run(_call(live, outbound)))
+    assert {name: _host_reached(asyncio.run(_call(saved(name), outbound))) - usual for name in allowed} == {
+        name: frozenset() for name in allowed
+    }
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [("openai", "gpt-4o-mini"), ("anthropic", "claude-3-5-haiku-latest"), ("gemini", "gemini-2.5-flash")],
+)
+@pytest.mark.parametrize("key", [{}, {"api_key": "stored-key"}], ids=["proxy key", "stored key"])
+def test_an_ordinary_model_change_needs_no_key(provider: str, model: str, key: dict[str, str]) -> None:
+    def saved(name: str) -> AgentSnapshot:
+        params: Final = {"custom_llm_provider": provider, "model": name, **key}
+        return agent(agent_card_params=card("http://10.0.0.5/a2a"), litellm_params=params)
+
+    assert asyncio.run(refused_address(saved(_USUAL_MODEL[provider]), saved(model))) is None
